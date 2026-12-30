@@ -1,0 +1,368 @@
+name: Build VizkoTweaker v1
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Tulis source
+        run: |
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'VZEOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          VZEOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'VZEOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          VZEOF
+          mkdir -p "$(dirname 'build.gradle')"
+          cat > 'build.gradle' <<'VZEOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          VZEOF
+          mkdir -p "$(dirname 'app/build.gradle')"
+          cat > 'app/build.gradle' <<'VZEOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.vizko.tweaker'
+            compileSdk 34
+            defaultConfig { applicationId 'com.vizko.tweaker'; minSdk 26; targetSdk 33; versionCode 1; versionName '1' }
+          }
+          dependencies {
+            implementation 'dev.rikka.shizuku:api:13.1.5'
+            implementation 'dev.rikka.shizuku:provider:13.1.5'
+          }
+          VZEOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'VZEOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="moe.shizuku.manager.permission.API_V23"/>
+            <queries><package android:name="moe.shizuku.privileged.api"/></queries>
+            <application android:label="VizkoTweaker" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".Main" android:exported="true"
+                android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|density|uiMode">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".Hud"/>
+              <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="com.vizko.tweaker.shizuku"
+                android:enabled="true" android:exported="true" android:multiprocess="false"
+                android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
+            </application>
+          </manifest>
+          VZEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/vizko/tweaker/Sh.java')"
+          cat > 'app/src/main/java/com/vizko/tweaker/Sh.java' <<'VZEOF'
+          package com.vizko.tweaker;
+          import java.io.*;
+          import java.lang.reflect.Method;
+          import rikka.shizuku.Shizuku;
+
+          class Sh {
+            static boolean ok() {
+              try { return Shizuku.pingBinder() && Shizuku.checkSelfPermission() == 0; }
+              catch (Throwable e) { return false; }
+            }
+            static String run(String cmd) {
+              if (!ok()) return "ERR: Shizuku belum aktif atau belum diizinkan";
+              try {
+                Method m = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
+                m.setAccessible(true);
+                Process p = (Process) m.invoke(null, new String[]{"sh", "-c", "{ " + cmd + "\n} 2>&1"}, null, null);
+                BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                StringBuilder s = new StringBuilder();
+                String line;
+                while ((line = r.readLine()) != null) s.append(line).append('\n');
+                p.waitFor();
+                return s.toString().trim();
+              } catch (Throwable e) { return "ERR: " + e.getMessage(); }
+            }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/vizko/tweaker/Stats.java')"
+          cat > 'app/src/main/java/com/vizko/tweaker/Stats.java' <<'VZEOF'
+          package com.vizko.tweaker;
+          import java.util.regex.*;
+
+          class Stats {
+            static long total, idle, last;
+            static synchronized String read() {
+              String o = Sh.run("head -1 /proc/stat; grep -E 'MemTotal|MemAvailable' /proc/meminfo; dumpsys battery | grep temperature; dumpsys SurfaceFlinger --timestats -dump | grep -m1 totalFrames; dumpsys SurfaceFlinger --timestats -clear -enable");
+              if (o.startsWith("ERR")) return "Shizuku belum aktif";
+              long now = System.currentTimeMillis();
+              int cpu = 0;
+              String[] f = o.split("\n")[0].trim().split("\\s+");
+              if (f.length > 8) {
+                long t = 0;
+                for (int i = 1; i <= 8; i++) t += Long.parseLong(f[i]);
+                long id = Long.parseLong(f[4]) + Long.parseLong(f[5]);
+                if (t > total) cpu = (int) (100 - 100 * (id - idle) / (t - total));
+                total = t; idle = id;
+              }
+              long all = num(o, "MemTotal:\\s+(\\d+)"), free = num(o, "MemAvailable:\\s+(\\d+)");
+              long frames = num(o, "totalFrames\\s*=\\s*(\\d+)");
+              String fps = last == 0 || now <= last ? "-" : String.valueOf(Math.round(frames * 1000f / (now - last)));
+              last = now;
+              return "FPS " + fps + " | CPU " + cpu + "% | RAM " + (all > 0 ? 100 * (all - free) / all : 0) + "% | " + num(o, "temperature:\\s+(\\d+)") / 10 + "\u00b0C";
+            }
+            static long num(String s, String re) {
+              Matcher m = Pattern.compile(re).matcher(s);
+              return m.find() ? Long.parseLong(m.group(1)) : 0;
+            }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/vizko/tweaker/Hud.java')"
+          cat > 'app/src/main/java/com/vizko/tweaker/Hud.java' <<'VZEOF'
+          package com.vizko.tweaker;
+          import android.app.*;
+          import android.content.Intent;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.TextView;
+
+          public class Hud extends Service {
+            TextView v;
+            volatile boolean on;
+            public IBinder onBind(Intent i) { return null; }
+            public int onStartCommand(Intent i, int flags, int id) {
+              if (on) return START_NOT_STICKY;
+              NotificationManager n = getSystemService(NotificationManager.class);
+              n.createNotificationChannel(new NotificationChannel("hud", "Overlay", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, new Notification.Builder(this, "hud").setContentTitle("Overlay FPS aktif").setSmallIcon(android.R.drawable.ic_menu_view).build());
+              v = new TextView(this);
+              v.setTextColor(Color.WHITE);
+              v.setTextSize(11);
+              v.setPadding(24, 10, 24, 10);
+              GradientDrawable bg = new GradientDrawable();
+              bg.setColor(0xB0000000);
+              bg.setCornerRadius(60);
+              v.setBackground(bg);
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(-2, -2,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT);
+              p.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+              try { getSystemService(WindowManager.class).addView(v, p); }
+              catch (Exception e) { v = null; stopSelf(); return START_NOT_STICKY; }
+              on = true;
+              Handler h = new Handler(Looper.getMainLooper());
+              new Thread(() -> {
+                while (on) {
+                  String s = Stats.read();
+                  h.post(() -> v.setText(s));
+                  SystemClock.sleep(1000);
+                }
+              }).start();
+              return START_NOT_STICKY;
+            }
+            public void onDestroy() {
+              on = false;
+              if (v != null && v.isAttachedToWindow()) getSystemService(WindowManager.class).removeView(v);
+            }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'app/src/main/java/com/vizko/tweaker/Main.java')"
+          cat > 'app/src/main/java/com/vizko/tweaker/Main.java' <<'VZEOF'
+          package com.vizko.tweaker;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.*;
+          import android.webkit.*;
+          import org.json.JSONObject;
+          import java.util.regex.*;
+          import rikka.shizuku.Shizuku;
+
+          public class Main extends Activity {
+            WebView w;
+            static final Handler H = new Handler(Looper.getMainLooper());
+            static final Runnable REVERT = () -> new Thread(() -> Sh.run("wm size reset; wm density reset")).start();
+
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.addJavascriptInterface(this, "A");
+              setContentView(w);
+              w.loadUrl("file:///android_asset/index.html");
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
+            }
+
+            @JavascriptInterface public void run(int id, String action, String arg) {
+              new Thread(() -> {
+                String out;
+                try { out = act(action, arg); } catch (Exception e) { out = "Gagal: " + e.getMessage(); }
+                String js = "done(" + id + "," + JSONObject.quote(out) + ")";
+                H.post(() -> w.evaluateJavascript(js, null));
+              }).start();
+            }
+
+            String act(String a, String arg) throws Exception {
+              if (!arg.matches("[A-Za-z0-9_. x]*")) return "Input tidak valid";
+              if (a.equals("izin")) {
+                if (!Shizuku.pingBinder()) return "Shizuku belum berjalan. Buka app Shizuku lalu tekan Start.";
+                if (Shizuku.checkSelfPermission() != 0) { Shizuku.requestPermission(1); return "Izinkan di popup Shizuku"; }
+                return "Shizuku aktif";
+              }
+              if (!Sh.ok()) return "Aktifkan Shizuku dulu";
+              switch (a) {
+                case "cache": {
+                  long before = free();
+                  String o = Sh.run("pm trim-caches 999999999999999");
+                  if (o.startsWith("ERR")) return o;
+                  SystemClock.sleep(1500);
+                  return "Cache dibersihkan, lega " + Math.max(0, free() - before) / 1048576 + " MB";
+                }
+                case "kill": {
+                  String keep = Sh.run("settings get secure default_input_method; cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME");
+                  StringBuilder c = new StringBuilder();
+                  int n = 0;
+                  for (String p : apps().split("\n")) {
+                    if (p.isEmpty() || p.equals(getPackageName()) || p.startsWith("moe.shizuku") || keep.contains(p + "/")) continue;
+                    c.append("am force-stop ").append(p).append("; ");
+                    n++;
+                  }
+                  Sh.run(c.toString());
+                  return n + " aplikasi dihentikan";
+                }
+                case "apps": return apps();
+                case "res": {
+                  Matcher m = Pattern.compile("Physical size: (\\d+)x(\\d+)").matcher(Sh.run("wm size"));
+                  Matcher d = Pattern.compile("Physical density: (\\d+)").matcher(Sh.run("wm density"));
+                  if (!m.find() || !d.find()) return "Ukuran layar tidak terbaca";
+                  int pw = Integer.parseInt(m.group(1)), ph = Integer.parseInt(m.group(2)), nw, nh;
+                  if (arg.contains("x")) {
+                    String[] s = arg.split("x");
+                    nw = Integer.parseInt(s[0].trim()); nh = Integer.parseInt(s[1].trim());
+                  } else {
+                    int pc = Integer.parseInt(arg);
+                    nw = pw * pc / 100; nh = ph * pc / 100;
+                  }
+                  if (nw < 480 || nh < 800 || nw > pw * 2 || nh > ph * 2) return "Resolusi di luar batas aman";
+                  int dpi = Integer.parseInt(d.group(1)) * nw / pw;
+                  H.removeCallbacks(REVERT);
+                  H.postDelayed(REVERT, 12000);
+                  Sh.run("wm size " + nw + "x" + nh + "; wm density " + dpi);
+                  return "CONFIRM";
+                }
+                case "keep": H.removeCallbacks(REVERT); return "Resolusi disimpan";
+                case "reset": H.removeCallbacks(REVERT); Sh.run("wm size reset; wm density reset"); return "Resolusi normal";
+                case "hz":
+                  if (arg.equals("0")) Sh.run("settings delete system peak_refresh_rate; settings delete system min_refresh_rate");
+                  else Sh.run("settings put system peak_refresh_rate " + arg + "; settings put system min_refresh_rate " + arg);
+                  return arg.equals("0") ? "Refresh rate otomatis" : "Diminta " + arg + " Hz";
+                case "game": {
+                  String[] s = arg.split(" ");
+                  String o = Build.VERSION.SDK_INT >= 33 ? Sh.run("cmd game set --fps " + s[1] + " " + s[0])
+                    : Sh.run("device_config put game_overlay " + s[0] + " mode=2,fps=" + s[1] + "; cmd game mode performance " + s[0]);
+                  return o.isEmpty() ? "Diterapkan, buka ulang aplikasinya" : o;
+                }
+                case "perf": {
+                  boolean on = arg.equals("1");
+                  String s = on ? "0.5" : "1";
+                  Sh.run("for k in window_animation_scale transition_animation_scale animator_duration_scale; do settings put global $k " + s + "; done; cmd power set-fixed-performance-mode-enabled " + on + (on ? "; settings put global low_power 0" : ""));
+                  return on ? "Mode performa aktif" : "Mode normal";
+                }
+                case "dev": {
+                  String[] s = arg.split(" ");
+                  boolean on = s[1].equals("1");
+                  String c;
+                  switch (s[0]) {
+                    case "touch": c = "settings put system show_touches " + s[1]; break;
+                    case "pointer": c = "settings put system pointer_location " + s[1]; break;
+                    case "awake": c = "settings put global stay_on_while_plugged_in " + (on ? 7 : 0); break;
+                    case "nokeep": c = "settings put global always_finish_activities " + s[1]; break;
+                    case "resize": c = "settings put global force_resizable_activities " + s[1]; break;
+                    case "msaa": c = "setprop debug.egl.force_msaa " + on; break;
+                    case "bars": c = "setprop debug.hwui.profile " + (on ? "visual_bars" : "false") + "; service call activity 1599295570"; break;
+                    default: return "Opsi tidak dikenal";
+                  }
+                  String o = Sh.run(c);
+                  return o.startsWith("ERR") ? o : (on ? "Dinyalakan" : "Dimatikan");
+                }
+                case "stats": return Stats.read();
+                case "hud":
+                  if (arg.equals("1")) {
+                    Sh.run("appops set " + getPackageName() + " SYSTEM_ALERT_WINDOW allow");
+                    SystemClock.sleep(400);
+                    startForegroundService(new Intent(this, Hud.class));
+                    return "Overlay dinyalakan";
+                  }
+                  stopService(new Intent(this, Hud.class));
+                  return "Overlay dimatikan";
+              }
+              return "?";
+            }
+            String apps() { return Sh.run("pm list packages -3 | cut -d: -f2 | sort"); }
+            long free() { return new android.os.StatFs("/data").getAvailableBytes(); }
+          }
+          VZEOF
+          mkdir -p "$(dirname 'app/src/main/assets/index.html')"
+          cat > 'app/src/main/assets/index.html' <<'VZEOF'
+          <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          :root{--t:#10131a;--g:rgba(255,255,255,.55);--e:rgba(255,255,255,.8);--a:#0a7aff}
+          @media(prefers-color-scheme:dark){:root{--t:#f3f5fa;--g:rgba(40,44,60,.55);--e:rgba(255,255,255,.14)}}
+          *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+          body{margin:0;padding:20px 16px 110px;font:15px system-ui;color:var(--t);min-height:100vh;background:linear-gradient(160deg,#9fd0ff,#d9c4ff 55%,#ffd2c2) fixed}
+          @media(prefers-color-scheme:dark){body{background:linear-gradient(160deg,#07162e,#1d1236 55%,#2a1420) fixed}}
+          h1{font-size:34px;margin:8px 4px 16px;letter-spacing:-.5px}
+          .c,nav{background:var(--g);border:1px solid var(--e);backdrop-filter:blur(24px) saturate(180%);box-shadow:inset 0 1px 0 var(--e),0 8px 30px #0002}
+          .c{border-radius:28px;padding:16px;margin-bottom:14px}
+          .c b{display:block;margin-bottom:10px;font-size:17px}
+          button,select,input{font:600 15px system-ui;border:0;border-radius:99px;padding:12px 16px;margin:4px 2px;color:var(--t);background:var(--e);transition:transform .35s cubic-bezier(.3,1.8,.5,1)}
+          button:active{transform:scale(.92)}.p{background:var(--a);color:#fff;width:100%}
+          select,input{width:100%}option{color:#000}
+          section{display:none}section.on{display:block;animation:in .45s cubic-bezier(.2,.9,.2,1)}
+          @keyframes in{from{opacity:0;transform:translateY(24px) scale(.97)}}
+          nav{position:fixed;left:14px;right:14px;bottom:18px;border-radius:99px;display:flex;padding:5px}
+          nav button{flex:1;background:none;padding:12px 0;margin:0}nav button.on{background:var(--e)}
+          .r{display:flex;justify-content:space-between;align-items:center;margin:4px 0}.r span{flex:1}
+          #m{position:fixed;top:12px;left:24px;right:24px;text-align:center;padding:14px;border-radius:24px;background:#000d;color:#fff;transform:translateY(-200%);transition:.45s cubic-bezier(.3,1.4,.5,1)}#m.on{transform:none}
+          #s{font-size:20px;font-weight:700}
+          @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+          </style>
+          <h1>Vizko Tweaker</h1><div id="m"></div>
+          <section class="on">
+           <div class="c"><div id="s">Memuat...</div></div>
+           <div class="c"><b>Bersih-bersih</b><button class="p" onclick="go('cache')">Hapus semua cache</button><button class="p" onclick="go('kill')">Tutup semua app background</button></div>
+           <div class="c"><b>Izin</b><button class="p" onclick="go('izin')">Hubungkan Shizuku</button></div>
+          </section>
+          <section>
+           <div class="c"><b>Performa</b><button onclick="go('perf','1')">Ngebut</button><button onclick="go('perf','0')">Normal</button></div>
+           <div class="c"><b>Refresh rate layar</b><button onclick="go('hz','60')">60</button><button onclick="go('hz','90')">90</button><button onclick="go('hz','120')">120</button><button onclick="go('hz','0')">Auto</button></div>
+           <div class="c"><b>FPS per aplikasi</b><select id="app" onfocus="load()"><option value="">Pilih aplikasi</option></select><select id="fps"><option>30</option><option>40</option><option selected>60</option><option>90</option><option>120</option></select><button class="p" onclick="app.value&&go('game',app.value+' '+fps.value)">Terapkan FPS</button></div>
+           <div class="c"><b>Overlay FPS, CPU, RAM, suhu</b><button onclick="go('hud','1')">Nyalakan</button><button onclick="go('hud','0')">Matikan</button></div>
+          </section>
+          <section>
+           <div class="c"><b>Resolusi</b><button onclick="go('res','90')">90%</button><button onclick="go('res','80')">80%</button><button onclick="go('res','70')">70%</button><input id="wh" placeholder="Custom, contoh 900x2000"><button class="p" onclick="go('res',wh.value)">Terapkan custom</button><button class="p" id="keep" hidden onclick="go('keep');this.hidden=true">Pertahankan (10 detik)</button><button onclick="go('reset')">Reset normal</button></div>
+          </section>
+          <section><div class="c" id="dev"><b>Opsi pengembang</b></div></section>
+          <nav></nav>
+          <script>
+          let n=0,cb={};
+          function go(a,v,f){let i=++n;cb[i]=f||say;A.run(i,a,String(v||''))}
+          function done(i,t){cb[i]&&cb[i](t);delete cb[i]}
+          let tm;function say(t){if(t=='CONFIRM'){keep.hidden=false;setTimeout(()=>keep.hidden=true,11000);t='Tekan Pertahankan, kalau tidak kembali normal'}m.textContent=t;m.className='on';clearTimeout(tm);tm=setTimeout(()=>m.className='',3000)}
+          let loaded;function load(){if(loaded)return;go('apps','',t=>{if(!t.includes('.'))return say(t);if(t.startsWith('ERR')||t.startsWith('Aktifkan'))return say(t);loaded=1;t.split('\n').forEach(p=>app.add(new Option(p,p)))})}
+          [['touch','Tampilkan sentuhan'],['pointer','Lokasi pointer'],['awake','Layar menyala saat dicas'],['nokeep','Jangan simpan aktivitas'],['resize','Paksa semua app bisa di-resize'],['msaa','Paksa 4x MSAA'],['bars','Grafik render GPU']].forEach(([k,l])=>{let d=document.createElement('div');d.className='r';d.innerHTML='<span>'+l+'</span><button>On</button><button>Off</button>';let b=d.querySelectorAll('button');b[0].onclick=()=>go('dev',k+' 1');b[1].onclick=()=>go('dev',k+' 0');dev.append(d)});
+          const S=document.querySelectorAll('section'),nv=document.querySelector('nav');
+          ['Home','Performa','Layar','Dev'].forEach((l,i)=>{let b=document.createElement('button');b.textContent=l;b.onclick=()=>{S.forEach((s,j)=>s.className=i==j?'on':'');[...nv.children].forEach(x=>x.className=x==b?'on':'');scrollTo(0,0);if(i==1)load()};if(!i)b.className='on';nv.append(b)});
+          let busy;setInterval(()=>{if(S[0].className&&!busy&&!document.hidden){busy=1;go('stats','',t=>{s.textContent=t;busy=0})}},1500);
+          </script>
+          VZEOF
+      - name: Build APK
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk VizkoTweaker_v1.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VizkoTweaker_v1
+          path: VizkoTweaker_v1.apk
